@@ -21,6 +21,7 @@
 #include <constants/CharacterClasses.h>
 #include <constants/Relics.h>
 #include <constants/PlayerStatusEffects.h>
+#include <constants/PowerCap.h>
 
 // powers that use justApplied:
 // Vulnerable, requires isSourceMonster and actionManager turn has ended
@@ -186,15 +187,15 @@ namespace sts {
                 break;
 
             case PS::DEXTERITY:
-                dexterity -= amount;    // dexterity should not be used by "hasStatusInternal"
+                dexterity = capPowerAmount(dexterity - amount);    // dexterity should not be used by "hasStatusInternal"
                 break;
 
             case PS::FOCUS:
-                focus -= amount;
+                focus = capPowerAmount(focus - amount);
                 break;
 
             case PS::STRENGTH:
-                strength -= amount;     // strength should not be used by "hasStatusInternal"
+                strength = capPowerAmount(strength - amount);     // strength should not be used by "hasStatusInternal"
                 break;
 
             default:
@@ -316,15 +317,15 @@ namespace sts {
                 return;
 
             case PS::DEXTERITY:
-                dexterity += amount;
+                dexterity = capPowerAmount(dexterity + amount);
                 return;
 
             case PS::FOCUS:
-                focus += amount;
+                focus = capPowerAmount(focus + amount);
                 return;
 
             case PS::STRENGTH:
-                strength += amount;
+                strength = capPowerAmount(strength + amount);
                 return;
 
             default:
@@ -395,15 +396,15 @@ namespace sts {
         }
 
         if (s == PlayerStatus::STRENGTH) {
-            strength += amount;
+            strength = capPowerAmount(strength + amount);
             return;
         }
         if (s == PlayerStatus::DEXTERITY) {
-            dexterity += amount;
+            dexterity = capPowerAmount(dexterity + amount);
             return;
         }
         if (s == PlayerStatus::FOCUS) {
-            focus += amount;
+            focus = capPowerAmount(focus + amount);
             return;
         }
 

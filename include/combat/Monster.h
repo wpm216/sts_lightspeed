@@ -17,6 +17,7 @@
 #include "constants/MonsterStatusEffects.h"
 #include "constants/MonsterIds.h"
 #include "constants/MonsterMoves.h"
+#include "constants/PowerCap.h"
 
 
 namespace sts {
@@ -300,7 +301,7 @@ namespace sts {
         }
 
         if (s == MonsterStatus::STRENGTH) {
-            strength -= amount;
+            strength = capPowerAmount(strength - amount);
             return;
         }
 
@@ -361,7 +362,7 @@ namespace sts {
                 return;
 
             case MonsterStatus::STRENGTH:
-                strength += amount;
+                strength = capPowerAmount(strength + amount);
                 setHasStatus<s>(true);
                 return;
 
@@ -543,7 +544,7 @@ namespace sts {
                 return;
 
             case MonsterStatus::STRENGTH:
-                strength += amount;
+                strength = capPowerAmount(strength + amount);
                 return;
 
             case MS::ANGRY:
