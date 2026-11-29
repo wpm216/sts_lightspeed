@@ -1134,6 +1134,219 @@ void init_rl_bindings(py::module_ &m) {
        py::arg("max_potions"), py::arg("incoming_damage"),
        "All per-state combat encodings of sts_rl.encoder.encode_state, bit-identical.");
 
+    // encode_combat_obs, written into two caller-owned buffers instead of 15 new
+    // arrays, so the caller can squash and hand the network every float input with
+    // one call each. Same arithmetic as encode_combat_obs (bit-identical).
+    //   floats (float32): RELICS[num_relics] COMBAT_CONTEXT[2] SCALARS[8]
+    //                     ENEMIES[max_enemies x enemy_w] PLAYER[player_w] HAND_COSTS[max_hand]
+    //   ints   (int64):   DECK[max_deck] HAND[max_hand] DRAW_PILE[max_deck]
+    //                     DISCARD_PILE[max_deck] EXHAUST_PILE[max_deck] POTIONS[max_potions]
+    //                     ENEMY_IDS MONSTER_MOVE_ID MONSTER_PREV_MOVE_ID [max_enemies each]
+    // enemy_w = 21 + len(enemy_status_ids) (+2 with incoming_damage), player_w =
+    // 10 + len(player_status_ids) (+3). The buffers may be longer (the caller keeps
+    // the map, shop and event after these); only these regions are written.
+    m.def("encode_combat_obs_into",
+          [](const GameContext &gc, const BattleContext &bc,
+             py::array_t<float, py::array::c_style> fbuf, py::array_t<int64_t, py::array::c_style> ibuf,
+             py::array_t<int64_t> card_tokens, py::array_t<int32_t> relic_table,
+             py::array_t<int32_t> potion_table, py::array_t<int32_t> monster_table,
+             int num_monsters, py::array_t<int32_t> enemy_status_ids,
+             py::array_t<bool> enemy_status_boolean, py::array_t<int32_t> player_status_ids,
+             int num_relics, int max_deck, int max_hand, int max_enemies, int max_potions,
+             bool incoming_damage) {
+        const auto tt = card_tokens.unchecked<1>();
+        const auto rt = relic_table.unchecked<1>();
+        const auto pt = potion_table.unchecked<1>();
+        const auto mt = monster_table.unchecked<1>();
+        const auto es = enemy_status_ids.unchecked<1>();
+        const auto eb = enemy_status_boolean.unchecked<1>();
+        const auto ps = player_status_ids.unchecked<1>();
+        const ssize_t nEs = es.shape(0), nPs = ps.shape(0);
+        const int enemyBase = 21 + static_cast<int>(nEs);
+        const int enemyW = enemyBase + (incoming_damage ? 2 : 0);
+        const int playerBase = 10 + static_cast<int>(nPs);
+        const int playerW = playerBase + (incoming_damage ? 3 : 0);
+        const ssize_t nF = num_relics + 2 + 8 + static_cast<ssize_t>(max_enemies) * enemyW + playerW + max_hand;
+        const ssize_t nI = 4 * static_cast<ssize_t>(max_deck) + max_hand + max_potions + 3 * max_enemies;
+        if (fbuf.size() < nF || ibuf.size() < nI) {
+            throw std::invalid_argument("encode_combat_obs_into: buffers too small");
+        }
+        float *f = fbuf.mutable_data();
+        int64_t *in = ibuf.mutable_data();
+        std::fill_n(f, nF, 0.0f);
+        std::fill_n(in, nI, 0);
+
+        float *relics = f, *ctx = relics + num_relics, *scalars = ctx + 2, *enemies = scalars + 8;
+        float *player = enemies + static_cast<ssize_t>(max_enemies) * enemyW, *costs = player + playerW;
+        int64_t *deck = in, *hand = deck + max_deck, *draw = hand + max_hand, *discard = draw + max_deck;
+        int64_t *exhaust = discard + max_deck, *potions = exhaust + max_deck, *ids = potions + max_potions;
+        int64_t *mv = ids + max_enemies, *pmv = mv + max_enemies;
+
+        auto tokens = [&](auto it, auto end, int64_t *o, ssize_t n) {
+            for (ssize_t i = 0; it != end && i < n; ++it, ++i) {
+                const int idx = static_cast<int>(it->id) * 2 + (it->upgraded ? 1 : 0);
+                if (idx >= 0 && idx < tt.shape(0)) o[i] = tt(idx);
+            }
+        };
+        const auto &cards = bc.cards;
+        const auto &p = bc.player;
+        tokens(gc.deck.cards.begin(), gc.deck.cards.end(), deck, max_deck);
+        tokens(cards.hand.begin(), cards.hand.begin() + cards.cardsInHand, hand, max_hand);
+        tokens(cards.drawPile.begin(), cards.drawPile.end(), draw, max_deck);
+        tokens(cards.discardPile.begin(), cards.discardPile.end(), discard, max_deck);
+        tokens(cards.exhaustPile.begin(), cards.exhaustPile.end(), exhaust, max_deck);
+
+        for (const auto &r : gc.relics.relics) {
+            const int id = static_cast<int>(r.id);
+            if (id >= 0 && id < rt.shape(0) && rt(id) >= 0) relics[rt(id)] = 1.0f;
+        }
+        for (int i = 0; i < bc.potionCapacity && i < max_potions; ++i) {
+            const int id = static_cast<int>(bc.potions[i]);
+            potions[i] = (id >= 0 && id < pt.shape(0) && pt(id) >= 0) ? pt(id) : 0;
+        }
+
+        const int bossFloor = std::min(gc.act * 17, 56);
+        ctx[0] = static_cast<float>(std::max(0.0, static_cast<double>(bossFloor - gc.floorNum)) / 17.0);
+        const int within = ((gc.floorNum % 17) + 17) % 17;
+        const int nextElite = ((6 - within % 6) % 6 + 6) % 6;
+        ctx[1] = static_cast<float>(std::min(static_cast<double>(nextElite), 6.0) / 6.0);
+
+        scalars[0] = static_cast<float>(static_cast<double>(p.curHp) / std::max(p.maxHp, 1));
+        scalars[1] = static_cast<float>(p.maxHp / 100.0);
+        scalars[2] = static_cast<float>(gc.gold / 1000.0);
+        scalars[3] = static_cast<float>(gc.floorNum / 60.0);
+        scalars[4] = static_cast<float>(gc.act / 4.0);
+        scalars[5] = static_cast<float>(p.energy / 10.0);
+        scalars[6] = static_cast<float>(p.block / 100.0);
+        scalars[7] = 1.0f;
+
+        int total = 0;
+        for (int i = 0; i < bc.monsters.monsterCount && i < max_enemies; ++i) {
+            const Monster &m = bc.monsters.arr[i];
+            float *row = enemies + static_cast<ssize_t>(i) * enemyW;
+            const int mid = (static_cast<int>(m.id) >= 0 && static_cast<int>(m.id) < mt.shape(0))
+                            ? mt(static_cast<int>(m.id)) : 0;
+            const auto dmg = m.getMoveBaseDamage(bc);
+            row[0] = static_cast<float>(static_cast<double>(mid) / num_monsters);
+            row[1] = static_cast<float>(static_cast<double>(m.curHp) / std::max(m.maxHp, 1));
+            row[2] = static_cast<float>(m.maxHp / 200.0);
+            row[3] = static_cast<float>(m.block / 100.0);
+            row[4] = static_cast<float>(m.strength / 20.0);
+            row[5] = static_cast<float>(m.vulnerable / 5.0);
+            row[6] = static_cast<float>(m.weak / 5.0);
+            row[7] = static_cast<float>(m.poison / 20.0);
+            row[8] = m.isAlive() ? 1.0f : 0.0f;
+            row[9] = m.isAttacking() ? 1.0f : 0.0f;
+            row[10] = static_cast<float>(dmg.damage / 100.0);
+            row[11] = static_cast<float>(static_cast<int>(dmg.attackCount) / 5.0);
+            row[12] = m.isEscaping() ? 1.0f : 0.0f;
+            row[13] = static_cast<float>(m.metallicize / 20.0);
+            row[14] = static_cast<float>(m.platedArmor / 20.0);
+            row[15] = static_cast<float>(m.artifact / 5.0);
+            row[16] = static_cast<float>(m.regen / 10.0);
+            row[17] = static_cast<float>(bc.turn / 20.0);
+            row[18] = m.isBlocking() ? 1.0f : 0.0f;
+            row[19] = m.isBuffing() ? 1.0f : 0.0f;
+            row[20] = m.isDebuffing() ? 1.0f : 0.0f;
+            for (ssize_t j = 0; j < nEs; ++j) {
+                const float raw = monsterStatusValue(m, static_cast<MonsterStatus>(es(j)));
+                row[21 + j] = eb(j) ? (raw > 0.0f ? 1.0f : 0.0f) : raw / 20.0f;
+            }
+            if (m.isAlive()) {
+                ids[i] = mid + 1;
+                mv[i] = static_cast<int>(m.moveHistory[0]);
+                pmv[i] = static_cast<int>(m.moveHistory[1]);
+                if (incoming_damage) {
+                    const int perHit = dmg.damage > 0 ? m.calculateDamageToPlayer(bc, dmg.damage) : 0;
+                    const int hits = dmg.damage > 0 ? static_cast<int>(dmg.attackCount) : 0;
+                    row[enemyBase] = static_cast<float>(perHit / 100.0);
+                    row[enemyBase + 1] = static_cast<float>(perHit * hits / 100.0);
+                    total += perHit * hits;
+                }
+            }
+        }
+
+        player[0] = static_cast<float>(p.energy / 10.0);
+        player[1] = static_cast<float>(p.block / 100.0);
+        player[2] = static_cast<float>(p.strength / 20.0);
+        player[3] = static_cast<float>(p.dexterity / 20.0);
+        player[4] = static_cast<float>(static_cast<int>(playerStatusValue(p, PlayerStatus::VULNERABLE)) / 5.0);
+        player[5] = static_cast<float>(static_cast<int>(playerStatusValue(p, PlayerStatus::WEAK)) / 5.0);
+        player[6] = static_cast<float>(static_cast<int>(playerStatusValue(p, PlayerStatus::FRAIL)) / 5.0);
+        player[7] = static_cast<float>(p.cardsPlayedThisTurn / 10.0);
+        player[8] = static_cast<float>(p.attacksPlayedThisTurn / 10.0);
+        player[9] = static_cast<float>(static_cast<double>(cards.cardsInHand) / max_hand);
+        for (ssize_t j = 0; j < nPs; ++j) {
+            player[10 + j] = playerStatusValue(p, static_cast<PlayerStatus>(ps(j))) / 20.0f;
+        }
+        if (incoming_damage) {
+            const int afterBlock = std::max(0, total - p.block);
+            player[playerBase] = static_cast<float>(total / 100.0);
+            player[playerBase + 1] = static_cast<float>(afterBlock / 100.0);
+            player[playerBase + 2] = static_cast<float>(static_cast<double>(afterBlock) / std::max(p.curHp, 1));
+        }
+
+        for (int i = 0; i < cards.cardsInHand && i < max_hand; ++i) {
+            costs[i] = static_cast<float>(std::max(0, static_cast<int>(cards.hand[i].costForTurn)) / 5.0);
+        }
+    }, py::arg("gc"), py::arg("bc"), py::arg("fbuf"), py::arg("ibuf"), py::arg("card_tokens"),
+       py::arg("relic_table"), py::arg("potion_table"), py::arg("monster_table"),
+       py::arg("num_monsters"), py::arg("enemy_status_ids"), py::arg("enemy_status_boolean"),
+       py::arg("player_status_ids"), py::arg("num_relics"), py::arg("max_deck"), py::arg("max_hand"),
+       py::arg("max_enemies"), py::arg("max_potions"), py::arg("incoming_damage"),
+       "encode_combat_obs into caller-owned float32 / int64 buffers (layout in the source).");
+
+    // sts_rl.encoder.encode_actions for in-combat actions: (max_actions, 6) int64 rows
+    // [category, card/potion token, source, target + 1, 0, cost]; categories 0 card,
+    // 1 potion, 2 end turn, 3 card select. Rows past len(actions) are zero.
+    m.def("encode_combat_actions",
+          [](const BattleContext &bc, const std::vector<search::Action> &actions,
+             py::array_t<int64_t> card_tokens, py::array_t<int32_t> potion_table, int max_actions) {
+        const auto tt = card_tokens.unchecked<1>();
+        const auto pt = potion_table.unchecked<1>();
+        py::array_t<int64_t> out({static_cast<ssize_t>(max_actions), static_cast<ssize_t>(6)});
+        int64_t *o = out.mutable_data();
+        std::fill_n(o, static_cast<ssize_t>(max_actions) * 6, 0);
+        const int handSize = bc.cards.cardsInHand;
+        const int n = std::min(static_cast<int>(actions.size()), max_actions);
+        for (int i = 0; i < n; ++i) {
+            const auto &a = actions[i];
+            int64_t *row = o + static_cast<ssize_t>(i) * 6;
+            const int src = a.getSourceIdx(), tgt = a.getTargetIdx();
+            switch (a.getActionType()) {
+                case search::ActionType::CARD: {
+                    int64_t tok = 0, cost = 0;
+                    if (src < handSize) {
+                        const auto &c = bc.cards.hand[src];
+                        const int idx = static_cast<int>(c.id) * 2 + (c.upgraded ? 1 : 0);
+                        if (idx >= 0 && idx < tt.shape(0)) tok = tt(idx);
+                        cost = std::max(0, std::min(7, static_cast<int>(c.costForTurn)));
+                    }
+                    row[0] = 0; row[1] = tok; row[2] = src; row[3] = tgt + 1; row[5] = cost;
+                    break;
+                }
+                case search::ActionType::POTION: {
+                    int64_t tok = 0;
+                    if (src < bc.potionCapacity) {
+                        const int id = static_cast<int>(bc.potions[src]);
+                        tok = (id >= 0 && id < pt.shape(0) && pt(id) >= 0) ? pt(id) : 0;
+                    }
+                    row[0] = 1; row[1] = tok; row[2] = src; row[3] = tgt + 1;
+                    break;
+                }
+                case search::ActionType::END_TURN:
+                    row[0] = 2;
+                    break;
+                case search::ActionType::SINGLE_CARD_SELECT:
+                case search::ActionType::MULTI_CARD_SELECT:
+                    row[0] = 3; row[2] = std::min(src, max_actions - 1);
+                    break;
+            }
+        }
+        return out;
+    }, py::arg("bc"), py::arg("actions"), py::arg("card_tokens"), py::arg("potion_table"),
+       py::arg("max_actions"), "sts_rl.encoder.encode_actions for in-combat actions.");
+
     // Master-deck counterpart of BattleContext.get_pile_token_array: same
     // token_table layout (index = card_id*2 + upgraded) and zero padding.
     m.def("get_deck_token_array",
