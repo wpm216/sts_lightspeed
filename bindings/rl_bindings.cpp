@@ -852,6 +852,13 @@ void init_rl_bindings(py::module_ &m) {
         .def_property_readonly("hand_size", [](const BattleContext &bc) {
             return bc.cards.cardsInHand;
         })
+        // Test hook. No normal card play queues an ExhaustSpecificCardInHand
+        // whose hand index has gone stale, so tests call this directly to
+        // reach the uniqueId fallback search.
+        .def("_exhaust_specific_card_in_hand", [](BattleContext &bc, int idx, std::int16_t uniqueId) {
+            bc.exhaustSpecificCardInHand(idx, uniqueId);
+        }, py::arg("idx"), py::arg("unique_id"),
+        "Test hook: run BattleContext::exhaustSpecificCardInHand(idx, unique_id).")
         .def_property_readonly("draw_pile", [](const BattleContext &bc) {
             return std::vector<CardInstance>(bc.cards.drawPile.begin(), bc.cards.drawPile.end());
         })

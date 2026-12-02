@@ -52,12 +52,14 @@ namespace sts {
         ActionFunction arr[capacity];
         ActionQueue() = default;
         ActionQueue(const ActionQueue &rhs) : size(rhs.size), back(rhs.back), front(rhs.front), bits(rhs.bits) {
+            // Live entries are arr[front .. front+size), wrapping at capacity.
             int cur = rhs.front;
             for (int i = 0; i < rhs.size; ++i) {
                 if (cur >= capacity) {
                     cur = 0;
                 }
                 arr[cur] = rhs.arr[cur];
+                ++cur;
             }
         }
 #else
